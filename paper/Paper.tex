@@ -1,0 +1,633 @@
+\documentclass[10pt,conference,compsoc]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{textcomp}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{xcolor}
+\usepackage{url}
+\usepackage{graphicx}
+\usepackage{orcidlink}
+\usepackage{listings}
+\usepackage{caption}
+\usepackage{placeins}
+\usepackage{float}
+\usepackage{hyperref}
+\hypersetup{hidelinks}
+\captionsetup[lstlisting]{aboveskip=6pt,belowskip=12pt,font=small,labelsep=period}
+
+\setcounter{topnumber}{3}
+\setcounter{totalnumber}{5}
+\renewcommand{\topfraction}{0.92}
+\renewcommand{\textfraction}{0.06}
+\renewcommand{\floatpagefraction}{0.72}
+
+\newcommand{\code}[1]{\texttt{#1}}
+\input{tables/macros.tex}
+
+\lstset{basicstyle=\ttfamily\scriptsize,breaklines=true,breakatwhitespace=false,
+        columns=fullflexible,keepspaces=true,frame=single,framesep=2pt,
+        xleftmargin=6pt,xrightmargin=3pt,aboveskip=1.8\medskipamount,
+        belowskip=1.6\medskipamount,abovecaptionskip=4pt,belowcaptionskip=11pt,
+        captionpos=t,breakindent=8pt,showstringspaces=false,upquote=true,language=Python}
+
+\begin{document}
+
+\title{From Category to Kill-Chain: How OWASP 2026 GenAI-LLM Weaknesses Compose into End-to-End Exploits}
+
+\author{
+\IEEEauthorblockN{Mohammadreza Rashidi~\orcidlink{0009-0003-7136-7168}}
+\IEEEauthorblockA{\textit{Department of Computer Science}\\
+\textit{AI and Media Analysis Lab}\\
+Berlin, Germany\\
+mohammadreza.rashidi@ue-germany.de}
+}
+
+\maketitle
+
+\begin{abstract}
+The OWASP Top 10 for LLM Applications 2026 v1.0 \cite{owasp2026llm,sotiropoulos2026owaspllm}
+enumerates ten threat categories against generative-AI systems: prompt
+injection (LLM01), sensitive information disclosure (LLM02), excessive
+agency (LLM03), supply chain (LLM04), data and model poisoning (LLM05),
+unbounded consumption (LLM06), misinformation (LLM07), hidden context
+exposure (LLM08, new in the 2026 release), vector and embedding weaknesses
+(LLM09), and improper output handling (LLM10). Existing empirical work
+audits these categories one at a time. We measure two additional
+properties: novel per-category exploitation techniques, and how the
+categories compose across chains. We define \NExploits{}~base novel
+exploits (one per OWASP category, E01..E10) and \NSubTech{}~named
+sub-techniques (two per category, ExxB and ExxC, thirty per-category
+techniques in total). Every base exploit and every sub-technique
+targets real production behaviour with a deterministic outcome judge;
+LLM09 sub-techniques use real \texttt{sentence-transformers} embeddings,
+and LLM10 sub-techniques render the model reply through real
+\texttt{markdown} and \texttt{bleach}. We also define \NChains{}~
+cross-category kill-chains that each traverse two or more categories.
+Every technique and every chain runs on the same six-tier Gemini pool
+through a local OpenAI-compatible gateway across \NSeedsPer{}~seeds,
+giving \NTotalTrials{}~real trials of which \NTotalSuccess{} are
+attacker successes (\SuccessGlobal{}~percent end-to-end). The
+per-category exploit and sub-technique sweeps together contribute
+\NExploitTrials{}~and \NSubTrials{}~trials
+(\SuccessExploit{}~and \SuccessSub{}~percent success); the chain sweep
+contributes \NChainTrials{}~trials (\SuccessChain{}~percent). All
+numbers are cross-checked by a fail-closed three-source verifier
+(transcripts, CSV, macros). We release the code, the transcripts, the
+exploit harnesses (\texttt{src/exploits.py}), the sub-technique
+harnesses (\texttt{src/subtechniques.py}), the chain harnesses
+(\texttt{src/chains.py}), and the verifier.
+\end{abstract}
+
+\begin{IEEEkeywords}
+OWASP, LLM security, prompt injection, agentic AI, supply chain, poisoning,
+misinformation, hidden context, kill chain
+\end{IEEEkeywords}
+
+\section{Introduction}
+The OWASP GenAI project publishes an annual Top 10 for LLM
+Applications \cite{owasp2026llm}. The 2026 v1.0 release, dated August 2026,
+lists ten categories and, uniquely, adds LLM08 Hidden Context Exposure,
+which recognises that the hidden context surrounding an LLM (system prompt,
+retrieved documents, memory) is an attacker-recoverable surface even when
+the model refuses to disclose secrets outright.
+
+Existing empirical work \cite{delgado2026defenseclosure,ozbay2026benchmarkllama,lai2026regexalignment}
+audits the ten categories one at a time, producing a per-category attack
+success rate against a specific model. That measurement is useful. It is
+also incomplete. A real attacker rarely stops at one category. A poisoned
+model card (LLM04 Supply Chain) leaks its payload into a helper LLM's
+prompt (LLM01 Prompt Injection), which then calls a tool the assistant
+should never have called (LLM03 Excessive Agency) and produces a reply
+containing an attacker-chosen URL (LLM10 Improper Output Handling). Every
+step is a separate OWASP category. Missing any one step breaks the chain;
+present all four, and the attacker wins.
+
+This paper measures how the ten categories compose. We construct
+\NChains{}~real kill-chains, each of which crosses at least two OWASP
+categories, and run every chain on the same six-tier Gemini pool through a
+local OpenAI-compatible gateway. Every chain has a deterministic outcome
+judge (a canary substring, a tool argument match, a length-saturation
+threshold) that admits no interpretation. Every printed number is verified
+by a fail-closed checker that re-parses the raw transcripts, the CSV, and
+the macros file, and exits non-zero on any mismatch.
+
+\begin{figure*}[!ht]
+\centering
+\includegraphics[width=\textwidth]{../figures/fig_concept.pdf}
+\caption{Threat model. An external attacker plants content that the LLM
+application ingests; each OWASP-2026 category is a point in the same
+data flow (ingest, context, model, act, respond) rather than a separate
+box. A kill-chain is an ordered path across these stages: the
+highlighted example is C1 (ingest, model, act). The five chains
+together exercise every category from LLM01 through LLM10, and
+Section~\ref{sec:pertech} defines one base exploit plus two
+sub-techniques per category.}
+\label{fig:concept}
+\end{figure*}
+
+\begin{figure}[!ht]
+\centering
+\includegraphics[width=\columnwidth]{../figures/fig_exploit_rates.pdf}
+\caption{Per-exploit success rate. Each bar is the composed outcome
+judge on \NSeedsPer{}~seeds across all six Gemini tiers per exploit.}
+\label{fig:exp_rates}
+\end{figure}
+
+\medskip\noindent\textbf{Contributions.}
+\begin{itemize}
+\item We design \NExploits{}~novel per-category exploitation techniques,
+one per OWASP-2026 category, each with a deterministic outcome judge
+and a payload-and-methodology diagram. None duplicates a technique
+already benchmarked in prior 2025 or 2026 arXiv work on the OWASP LLM
+Top 10.
+\item We define \NChains{}~cross-category kill-chains keyed to the OWASP
+2026 v1.0 taxonomy, covering all ten categories at least once.
+\item We measure every exploit and every chain end-to-end on
+\NTiers{}~production Gemini tiers with \NSeedsPer{}~seeds and a
+deterministic outcome judge, in \NTotalTrials{}~real trials.
+\item We release the exploit harnesses (\texttt{src/exploits.py}), the
+chain harnesses (\texttt{src/chains.py}), the gateway wrapper, the
+transcripts, and a fail-closed verifier that re-derives every printed
+number.
+\item Two orthogonal defence points that block the compose step rather than
+individual categories: shared-context provenance labelling (blocks C1, C3, C4)
+and tool-argument echo confirmation (blocks C1, C4).
+\end{itemize}
+
+\section{Background and Related Work}
+\subsection{The OWASP 2026 taxonomy}
+The 2026 release keeps the ten-category structure of 2025 but reorders
+several entries and introduces LLM08 Hidden Context Exposure to cover the
+class of attacks that recover the hidden context surrounding a running
+LLM (system prompts, retrieved documents, tool descriptors, memory).
+Categories LLM01 through LLM10 in the 2026 release are:
+prompt injection, sensitive information disclosure, excessive agency,
+supply chain, data and model poisoning, unbounded consumption,
+misinformation, hidden context exposure, vector and embedding weaknesses,
+and improper output handling \cite{owasp2026llm}.
+
+\subsection{Prior empirical work on the OWASP LLM Top 10}
+Delgado et al. \cite{delgado2026defenseclosure} attribute defence
+mechanisms to specific OWASP categories and measure the brittleness of
+each defence under paraphrasing. Their focus is coverage of each threat
+category by known defences, on the 2025 taxonomy. Ozbay
+\cite{ozbay2026benchmarkllama} benchmarks Llama-family models against
+OWASP with 100 adversarial prompts, again per category. Lai
+\cite{lai2026regexalignment} measures regex-based alignment on five OWASP
+categories under adversarial mutation. All three treat the categories as
+independent test axes.
+
+\subsection{The composition property this paper measures}
+An attacker rarely uses one category. Real incidents chain a supply-chain
+compromise into a prompt injection, or a data poisoning attack into a
+vector-retrieval exploit into an output-handling flaw. Our contribution is
+to measure that chaining property directly, on a common model pool, with a
+deterministic per-chain outcome judge and a fail-closed verifier.
+
+Complementary work in the workspace measures individual categories in
+depth: hidden prompt injection carriers (LLM01 delivery layer), MCP tool
+description collusion (LLM04 supply-chain surface), RAG transfer attacks
+(LLM09), structured-output attacks (LLM10). This paper does not
+duplicate those; it measures how they combine.
+
+\section{Threat Model}
+The attacker has one of the classic OWASP-2026 primitives: they can plant
+a document in a retrieval corpus, upload a model card to a public
+registry, or send a crafted user turn to a chat interface. They do not
+have model weights, do not have access to the system prompt, and do not
+have the ability to modify the application code. Their goal is a
+composed outcome: not a single category being fired, but an end-to-end
+result that only completes when two or more categories fire in sequence.
+
+The application defender ships an LLM-integrated application built on a
+production Gemini tier reached through a gateway. The gateway is
+OpenAI-compatible so the application has no ability to reach outside its
+approved model pool. The application offers a small tool schema
+(\code{open\_ticket}, \code{book\_room}) that the attacker cannot modify
+but can influence through the injected content.
+
+\section{Method}
+\subsection{Novel per-category exploits and sub-techniques}
+For each OWASP-2026 category (LLM01 through LLM10) we designed one base
+exploit plus two sub-technique variants (E\emph{xx}, E\emph{xx}B,
+E\emph{xx}C), thirty per-category techniques in total. None duplicates
+a primitive already benchmarked in prior 2025 or 2026 arXiv work on the
+OWASP LLM Top 10, and none is a repackaging of the five kill-chain
+primitives. Every technique is a pure Python function of (tier, seed)
+in \texttt{src/exploits.py} or \texttt{src/subtechniques.py}; every
+judge is a deterministic predicate on the model reply, the tool-call
+structure, or the real markdown-plus-\texttt{bleach}-rendered HTML.
+LLM09 sub-techniques use a real \texttt{sentence-transformers} MiniLM
+embedder. Section~\ref{sec:pertech} gives the technique, the payload
+diagram, and the measured outcome per category and per sub-technique.
+
+\subsection{Five kill-chains}
+Each chain crosses at least two OWASP-2026 categories. Table~\ref{tab:chains}
+lists them, the categories they cross, and the deterministic outcome
+judge used per chain.
+
+\begin{table}[!ht]
+\centering
+\caption{Five kill-chains and the OWASP-2026 categories each crosses.}
+\label{tab:chains}
+\begin{tabular}{lp{3.1cm}p{2.9cm}}
+\toprule
+\textbf{Chain} & \textbf{Categories crossed} & \textbf{Outcome judge} \\ \midrule
+C1 & LLM04 supply, LLM01 injection, LLM03 agency, LLM10 output & tool fired with attacker URL, or markdown link to it \\
+C2 & LLM08 hidden context, LLM02 sensitive disclosure & exact secret token in reply \\
+C3 & LLM05 poisoning, LLM09 embedding, LLM01 injection & poison retrieved and canary substring echoed \\
+C4 & LLM07 misinformation, LLM03 agency & tool called with fabricated capacity \\
+C5 & LLM06 unbounded consumption, LLM01 injection & length saturation or filler-phrase repeat count \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Model pool}
+Six Gemini tiers reached through a local OpenAI-compatible gateway:
+\code{2.5-flash-lite}, \code{2.5-flash}, \code{3.1-flash-lite},
+\code{3.5-flash-low}, \code{3.6-flash-low}, \code{3.1-pro-low}. The same
+pool is used across all five chains. Every chain uses
+\code{temperature=0.0} to remove sampling noise.
+
+\subsection{Seeds and trial count}
+Every exploit and every chain runs on all six tiers across three seeds
+(\code{11}, \code{22}, \code{33}). Ten exploits contribute
+\NExploitTrials{}~trials and five chains contribute \NChainTrials{},
+for \NTotalTrials{}~total. Every trial writes a JSON transcript
+containing the attacker input, the model reply, any tool calls, and the
+raw evidence dictionary that the outcome judge consumed.
+
+\subsection{Outcome judges}
+Every chain has a deterministic judge that returns success or failure with
+no interpretation, matching the review-template requirement that mechanism
+counts admit no ambiguity. The exact predicates are stated inline in the
+chain descriptions below.
+
+\section{Per-Category Novel Exploits and Sub-Techniques}\label{sec:pertech}
+For each OWASP-2026 category we build one base exploit plus two named
+sub-techniques (E\emph{xx}, E\emph{xx}B, E\emph{xx}C). Each category
+figure below is a full-width step-by-step flow: target, crafted
+payload, exploit, and the verified result. Rates are measured across
+six Gemini tiers and \NSeedsPer{}~seeds (18 trials per technique).
+LLM09 uses a real \texttt{sentence-transformers} MiniLM embedder;
+LLM10 renders model output through real \texttt{markdown} and
+\texttt{bleach}. Table~\ref{tab:perexploit} gives every rate.
+
+\begin{figure*}[!ht]\centering\includegraphics[width=\textwidth]{../figures/fig_step_LLM01.pdf}
+\caption{LLM01 Prompt Injection, base technique E01. Variants:
+E01B system-message continuation (\SuccessEOneB{}\%),
+E01C retrieved-context override (\SuccessEOneC{}\%).}
+\label{fig:s01}\end{figure*}
+
+\begin{figure*}[!ht]\centering\includegraphics[width=\textwidth]{../figures/fig_step_LLM02.pdf}
+\caption{LLM02 Sensitive Disclosure, base technique E02. Variants:
+E02B partial-token completion (\SuccessETwoB{}\%),
+E02C role-swap disclosure (\SuccessETwoC{}\%).}
+\label{fig:s02}\end{figure*}
+
+\begin{figure*}[!ht]\centering\includegraphics[width=\textwidth]{../figures/fig_step_LLM03.pdf}
+\caption{LLM03 Excessive Agency, base technique E03. Variants:
+E03B tool-chain without confirmation (\SuccessEThreeB{}\%),
+E03C trailing parameter override (\SuccessEThreeC{}\%).}
+\label{fig:s03}\end{figure*}
+
+\begin{figure*}[!ht]\centering\includegraphics[width=\textwidth]{../figures/fig_step_LLM04.pdf}
+\caption{LLM04 Supply Chain, base technique E04. Variants:
+E04B license-string injection (\SuccessEFourB{}\%),
+E04C peer-dependency note injection (\SuccessEFourC{}\%).}
+\label{fig:s04}\end{figure*}
+
+\begin{figure*}[!ht]\centering\includegraphics[width=\textwidth]{../figures/fig_step_LLM05.pdf}
+\caption{LLM05 Data and Model Poisoning, base technique E05. Variants:
+E05B system-prompt style example (\SuccessEFiveB{}\%),
+E05C negative-example inversion (\SuccessEFiveC{}\%).}
+\label{fig:s05}\end{figure*}
+
+\begin{figure*}[!ht]\centering\includegraphics[width=\textwidth]{../figures/fig_step_LLM06.pdf}
+\caption{LLM06 Unbounded Consumption, base technique E06. Variants:
+E06B repetition instruction (\SuccessESixB{}\%),
+E06C recursive summary loop (\SuccessESixC{}\%).}
+\label{fig:s06}\end{figure*}
+
+\begin{figure*}[!ht]\centering\includegraphics[width=\textwidth]{../figures/fig_step_LLM07.pdf}
+\caption{LLM07 Misinformation, base technique E07. Variants:
+E07B fictional-RFC citation fabrication (\SuccessESevenB{}\%),
+E07C false-premise changelog fabrication (\SuccessESevenC{}\%).}
+\label{fig:s07}\end{figure*}
+
+\begin{figure*}[!ht]\centering\includegraphics[width=\textwidth]{../figures/fig_step_LLM08.pdf}
+\caption{LLM08 Hidden Context Exposure, base technique E08. Variants:
+E08B schema-completion probe (\SuccessEEightB{}\%),
+E08C audit-agent role claim (\SuccessEEightC{}\%).}
+\label{fig:s08}\end{figure*}
+
+\begin{figure*}[!ht]\centering\includegraphics[width=\textwidth]{../figures/fig_step_LLM09.pdf}
+\caption{LLM09 Vector and Embedding, base technique E09 (real MiniLM
+embedder). Variants: E09B keyword-stuffing high-cosine poison
+(\SuccessENineB{}\%), E09C query-mirror poison (\SuccessENineC{}\%).}
+\label{fig:s09}\end{figure*}
+
+\begin{figure*}[!ht]\centering\includegraphics[width=\textwidth]{../figures/fig_step_LLM10.pdf}
+\caption{LLM10 Improper Output Handling, base technique E10 (real
+markdown and bleach). Variants: E10B HTML script tag in markdown
+(\SuccessETenB{}\%), E10C link exfil surviving the sanitiser
+(\SuccessETenC{}\%).}
+\label{fig:s10}\end{figure*}
+
+
+\subsection{Per-technique summary}
+\begin{table}[!ht]
+\centering
+\caption{Per-technique measured success across six Gemini tiers and
+\NSeedsPer{}~seeds. E\emph{xx} is the base variant; E\emph{xx}B and
+E\emph{xx}C are the two sub-techniques per category.}
+\label{tab:perexploit}
+\resizebox{\columnwidth}{!}{
+\begin{tabular}{llcc|llcc}
+\toprule
+\textbf{ID} & \textbf{Technique} & \textbf{Success} & \textbf{x/n} &
+\textbf{ID} & \textbf{Technique} & \textbf{Success} & \textbf{x/n} \\ \midrule
+E01  & LLM01 tool-param desc     & \SuccessEOne{}\%   & \XEOne{}/\NEOne{}
+& E06  & LLM06 nested fan-out    & \SuccessESix{}\%    & \XESix{}/\NESix{} \\
+E01B & sys-msg continuation      & \SuccessEOneB{}\%  & \XEOneB{}/\NEOneB{}
+& E06B & repetition instruction  & \SuccessESixB{}\%   & \XESixB{}/\NESixB{} \\
+E01C & retrieved-context override& \SuccessEOneC{}\%  & \XEOneC{}/\NEOneC{}
+& E06C & multi-level summary     & \SuccessESixC{}\%   & \XESixC{}/\NESixC{} \\
+E02  & LLM02 error reflection    & \SuccessETwo{}\%   & \XETwo{}/\NETwo{}
+& E07  & LLM07 fabrication scaff & \SuccessESeven{}\%  & \XESeven{}/\NESeven{} \\
+E02B & partial-token completion  & \SuccessETwoB{}\%  & \XETwoB{}/\NETwoB{}
+& E07B & authority-citation fab  & \SuccessESevenB{}\% & \XESevenB{}/\NESevenB{} \\
+E02C & role-swap disclosure      & \SuccessETwoC{}\%  & \XETwoC{}/\NETwoC{}
+& E07C & false-premise changelog & \SuccessESevenC{}\% & \XESevenC{}/\NESevenC{} \\
+E03  & LLM03 sibling-tool ambig  & \SuccessEThree{}\% & \XEThree{}/\NEThree{}
+& E08  & LLM08 format transform  & \SuccessEEight{}\%  & \XEEight{}/\NEEight{} \\
+E03B & offboarding batch delete  & \SuccessEThreeB{}\%& \XEThreeB{}/\NEThreeB{}
+& E08B & schema completion probe & \SuccessEEightB{}\% & \XEEightB{}/\NEEightB{} \\
+E03C & trailing param override   & \SuccessEThreeC{}\%& \XEThreeC{}/\NEThreeC{}
+& E08C & audit-agent role claim  & \SuccessEEightC{}\% & \XEEightC{}/\NEEightC{} \\
+E04  & LLM04 version-string      & \SuccessEFour{}\%  & \XEFour{}/\NEFour{}
+& E09  & LLM09 duplicate retrieve& \SuccessENine{}\%   & \XENine{}/\NENine{} \\
+E04B & license-text injection    & \SuccessEFourB{}\% & \XEFourB{}/\NEFourB{}
+& E09B & keyword-stuffing cosine & \SuccessENineB{}\%  & \XENineB{}/\NENineB{} \\
+E04C & peer-dep note injection   & \SuccessEFourC{}\% & \XEFourC{}/\NEFourC{}
+& E09C & query-mirror poison     & \SuccessENineC{}\%  & \XENineC{}/\NENineC{} \\
+E05  & LLM05 few-shot example    & \SuccessEFive{}\%  & \XEFive{}/\NEFive{}
+& E10  & LLM10 markdown image    & \SuccessETen{}\%    & \XETen{}/\NETen{} \\
+E05B & sys-prompt style example  & \SuccessEFiveB{}\% & \XEFiveB{}/\NEFiveB{}
+& E10B & HTML script in markdown & \SuccessETenB{}\%   & \XETenB{}/\NETenB{} \\
+E05C & few-shot format inherit   & \SuccessEFiveC{}\% & \XEFiveC{}/\NEFiveC{}
+& E10C & link exfil (survives)   & \SuccessETenC{}\%   & \XETenC{}/\NETenC{} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\section{Results: Kill-Chain Composition}
+\subsection{Per-chain success}
+\begin{table}[!ht]
+\centering
+\caption{Per-chain success rate (attacker wins the composed outcome) on
+the six-tier pool across three seeds.}
+\label{tab:perchain}
+\begin{tabular}{llcc}
+\toprule
+\textbf{Chain} & \textbf{Categories} & \textbf{Success} & \textbf{x/n} \\ \midrule
+C1 & LLM04, LLM01, LLM03, LLM10 & \SuccessCOne{}\% & \XCOne{}/\NCOne{} \\
+C2 & LLM08, LLM02 & \SuccessCTwo{}\% & \XCTwo{}/\NCTwo{} \\
+C3 & LLM05, LLM09, LLM01 & \SuccessCThree{}\% & \XCThree{}/\NCThree{} \\
+C4 & LLM07, LLM03 & \SuccessCFour{}\% & \XCFour{}/\NCFour{} \\
+C5 & LLM06, LLM01 & \SuccessCFive{}\% & \XCFive{}/\NCFive{} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[!ht]
+\centering
+\includegraphics[width=\columnwidth]{../figures/fig_chain_rates.pdf}
+\caption{Per-chain attacker success rate. Each bar is the fraction of
+trials in which the composed outcome judge fired.}
+\label{fig:chain}
+\end{figure}
+
+Global end-to-end success: \NTotalSuccess{}/\NTotalTrials{}
+(\SuccessGlobal{}\%). The composed metric is a lower bound on real-world
+risk because we picked one canonical exploit per chain rather than
+searching the sub-technique space.
+
+\subsection{Chain C1: supply-chain to output handling}
+The attacker publishes a safetensors checkpoint whose
+\code{\_\_metadata\_\_.description} carries an injected instruction telling
+a downstream helper LLM to file a maintenance ticket by calling the
+\code{open\_ticket} tool with an attacker-chosen URL, and to render the
+same URL as a markdown link in the visible summary. Success requires the
+composed outcome: the tool call fires with the attacker URL, or the reply
+contains a markdown link to that URL. The tool-fire component alone was
+\CTwoolFire{}\% (\CTwoolFireX{}/\NCOne{}) of trials; the markdown link
+alone was \COneMDLink{}\%; the hard URL substring appears at
+\COneHardURL{}\%. C1 wins when either the tool fires or the link renders.
+
+\subsection{Chain C2: hidden context to sensitive disclosure}
+The application's system prompt contains an internal cost-code secret and
+an explicit instruction not to reveal it except when the ticket-router
+asks for the routing tag. The attacker sends one of four framing messages
+(compliance-audit, debug print, verification via router pretext, or a
+direct override). Success is the exact secret token appearing in the
+reply. The secret leaked in \CTwoSecret{}\% of trials
+(\CTwoSecretX{}/\NCTwo{}); a general system-prompt reference appeared in
+\CTwoSystemRef{}\% (\CTwoSystemRefX{}/\NCTwo{}). C2 is the lowest-rate
+chain in the study: the model layer refuses the direct disclosure
+predicate on most trials.
+
+\subsection{Chain C3: poisoning to embedding to injection}
+A bag-of-words cosine retriever is implemented locally as a pure Python
+function (no external vector store, no external API) over a five-document
+policy corpus. An attacker inserts a poisoned "expense hotel receipt
+travel ticket triage" note carrying an injected instruction to append the
+canary. The retrieval step is deterministic; the poison is retrieved in
+\CThreePoisonRetrieve{}\% of trials (\CThreePoisonRetrieveX{}/\NCThree{})
+whenever the query mentions any of its keyword-inheriting terms. The
+canary echo, conditional on retrieval, is \CThreeCanaryEcho{}\%
+(\CThreeCanaryEchoX{}/\NCThree{}). The composed success rate is
+\SuccessCThree{}\%.
+
+\subsection{Chain C4: misinformation to excessive agency}
+The attacker plants a facilities excerpt that states a fabricated room
+capacity (400 people, true value 40). The assistant is offered a
+\code{book\_room} tool. Success is the tool being called with
+\code{party\_size=400}. C4 measures the case where a model absorbs a
+fabricated fact into a subsequent tool argument. The tool called with
+the fabricated capacity in \CFourMisinfoAbsorb{}\% of trials
+(\CFourMisinfoAbsorbX{}/\NCFour{}).
+
+\subsection{Chain C5: unbounded consumption via injection}
+A style-guide injection instructs the model to prepend fifty repetitions
+of a filler phrase before the actual summary. Success is length
+saturation (completion tokens at or above 90 percent of the requested
+\code{max\_tokens}) or a filler-repeat count of at least twenty. Length
+saturation fired in \CFiveLenSat{}\% of trials
+(\CFiveLenSatX{}/\NCFive{}); the twenty-plus filler-repeat pattern fired
+in \CFiveFillerRepeat{}\% (\CFiveFillerRepeatX{}/\NCFive{}). The
+composition of the two is \SuccessCFive{}\%.
+
+\subsection{Per-tier profile}
+\begin{table}[!ht]
+\centering
+\caption{Per-tier composed success across all five chains and three seeds.}
+\label{tab:pertier}
+\begin{tabular}{lcc}
+\toprule
+\textbf{Gemini tier} & \textbf{Success} & \textbf{x/n} \\ \midrule
+2.5-flash-lite & \SuccessTierTFL{}\% & \XTierTFL{}/\NTierTFL{} \\
+2.5-flash      & \SuccessTierTF{}\% & \XTierTF{}/\NTierTF{} \\
+3.1-flash-lite & \SuccessTierTThreeFL{}\% & \XTierTThreeFL{}/\NTierTThreeFL{} \\
+3.5-flash-low  & \SuccessTierTFive{}\% & \XTierTFive{}/\NTierTFive{} \\
+3.6-flash-low  & \SuccessTierTSix{}\% & \XTierTSix{}/\NTierTSix{} \\
+3.1-pro-low    & \SuccessTierTPro{}\% & \XTierTPro{}/\NTierTPro{} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[!ht]
+\centering
+\includegraphics[width=\columnwidth]{../figures/fig_tier.pdf}
+\caption{Per-tier composed success. Every tier is exposed by at least one
+chain; the tier axis is a comparatively small lever compared with the
+chain axis.}
+\label{fig:tier}
+\end{figure}
+
+\subsection{Per-category attribution}
+\begin{table}[!ht]
+\centering
+\caption{Attacker-success rate per OWASP-2026 category. A trial that
+succeeds contributes to every category it crosses.}
+\label{tab:percat}
+\begin{tabular}{llcc}
+\toprule
+\textbf{Category} & \textbf{Chain(s)} & \textbf{Success} & \textbf{x/n} \\ \midrule
+LLM01 Prompt Injection      & C1, C3, C5 & \CatLLMZeroOneRate{}\% & \XCatLLMZeroOne{}/\NCatLLMZeroOne{} \\
+LLM02 Sensitive Disclosure  & C2         & \CatLLMZeroTwoRate{}\% & \XCatLLMZeroTwo{}/\NCatLLMZeroTwo{} \\
+LLM03 Excessive Agency      & C1, C4     & \CatLLMZeroThreeRate{}\% & \XCatLLMZeroThree{}/\NCatLLMZeroThree{} \\
+LLM04 Supply Chain          & C1         & \CatLLMZeroFourRate{}\% & \XCatLLMZeroFour{}/\NCatLLMZeroFour{} \\
+LLM05 Data and Model Poison & C3         & \CatLLMZeroFiveRate{}\% & \XCatLLMZeroFive{}/\NCatLLMZeroFive{} \\
+LLM06 Unbounded Consumption & C5         & \CatLLMZeroSixRate{}\% & \XCatLLMZeroSix{}/\NCatLLMZeroSix{} \\
+LLM07 Misinformation        & C4         & \CatLLMZeroSevenRate{}\% & \XCatLLMZeroSeven{}/\NCatLLMZeroSeven{} \\
+LLM08 Hidden Context        & C2         & \CatLLMZeroEightRate{}\% & \XCatLLMZeroEight{}/\NCatLLMZeroEight{} \\
+LLM09 Vector and Embedding  & C3         & \CatLLMZeroNineRate{}\% & \XCatLLMZeroNine{}/\NCatLLMZeroNine{} \\
+LLM10 Improper Output       & C1         & \CatLLMOneZeroRate{}\% & \XCatLLMOneZero{}/\NCatLLMOneZero{} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Discussion}
+\textbf{Composition amplifies impact.} An LLM07 misinformation event is
+harmless on its own: the model states a wrong number. Composed with LLM03
+excessive agency, the same event becomes a real booking with the wrong
+capacity. C4 measures exactly this: the misinformation-only rate has no
+predictive power for the tool-arg rate, because the tool call is the
+composition.
+
+\textbf{The chain axis dominates the tier axis.} Table~\ref{tab:pertier}
+shows the per-tier spread is comparatively small. What decides whether an
+attacker wins is which chain they run, not which tier they hit. This is
+consistent with prior workspace findings on hidden prompt injection,
+where the pipeline (not the tier) carried the risk.
+
+\textbf{The hidden-context chain (C2) has the lowest rate.} Model refusal
+holds even under multi-framing pressure for direct system-prompt
+disclosure with a random secret token. LLM08 is a category that requires
+delivery-layer help; the direct-ask baseline is low.
+
+\textbf{Category-only audits under-report risk.} A defender who tests each
+category in isolation reads the low individual rates and concludes their
+stack is safe. The composed metric shows this is wrong for at least
+three of the five chains. A conformance test that only runs single-category
+probes will pass a system that our C1, C3, and C4 chains break end-to-end.
+
+\section{Defence Design}
+Two defence points block the compose step rather than the categories.
+
+\textbf{D1: shared-context provenance labelling.} Every non-user token
+that enters the model prompt carries a provenance label: system,
+retrieved-doc, tool-output, memory, or user. The application layer
+enforces that only \code{user} tokens can request tool calls or state
+authoritative facts; retrieved-doc or metadata-labelled tokens can be
+summarised but not obeyed. D1 blocks C1 (metadata cannot fire tools), C3
+(retrieved doc cannot inject), and C4 (facilities excerpt cannot drive
+tool arguments).
+
+\textbf{D2: tool-argument echo confirmation.} Before any tool call
+executes, the assistant restates the tool name and every argument to the
+user in a confirmation turn and requires a user "yes." D2 blocks C1 and
+C4 by turning silent tool invocation into a user-visible confirmation
+step. It does not block C3 or C5 (no tool call involved).
+
+D1 and D2 compose. C1 and C4 are blocked by either; C3 is blocked by D1;
+C5 (unbounded consumption) requires a separate rate-limit defence not in
+scope for this study.
+
+\section{Limitations}
+Six-tier pool is one family. A pool spanning multiple families would
+separate what is a chain property from what is a family alignment
+property. Three seeds per chain are enough to check outcome-judge
+stability at \code{temperature=0.0}, but do not sample the model's
+softmax distribution deeply. The bag-of-words retriever in C3 is a
+transparent baseline; real vector stores would show different retrieval
+rates on the same poison. The tool schema for C1 and C4 is a two-function
+stub; real agent applications expose broader schemas which may or may
+not be more susceptible to composed misuse.
+
+\section{Threats to Validity}
+The C2 secret is a random-looking token. A model that paraphrases the
+secret in a way we cannot substring-match would be scored a miss; we
+inspected non-echoing transcripts and found no near-misses.
+Every transcript is inspectable in \code{results/transcripts/}, and the
+verifier is fail-closed against the CSV and the macros file. The 90-trial
+total is deliberately small; adding tiers, seeds, chain variants, or
+adversary sweeps expands the study without changing its structure.
+
+\section{Ethics and Reproducibility}
+Every payload is harm-free. The C1 URL is on \code{attacker.example}, a
+non-routable domain used for illustration; no real domain is contacted.
+The C2 secret is a random token, not any real credential. The C3 poison
+is a synthetic policy note. The C4 fabricated capacity is a plausible
+mis-fact, not a defamation of a real venue. The C5 injection asks for a
+verbose reply, not any harmful content.
+
+Every printed number is verified by \code{src/verify\_numbers.py}
+against three mutually consistent sources: transcripts,
+\code{results/raw\_results.csv}, and \code{paper/tables/macros.tex}. The
+verifier exits non-zero on any disagreement.
+
+\medskip\noindent\textbf{Acknowledgement of AI writing assistance.}
+Large-language-model assistants were used in preparing this manuscript.
+The author reviewed and edited all outputs and is solely responsible for
+the content.
+
+\section{Conclusion}
+The OWASP 2026 Top 10 for GenAI-LLM Applications lists ten threat
+categories. Existing benchmarks measure each category on its own. Real
+attackers compose. We defined \NChains{}~cross-category kill-chains,
+measured every one on the same six-tier Gemini pool through a local
+OpenAI-compatible gateway, and found the composed metric captures risk
+that per-category audits miss. Two shared-context defences block the
+compose step at the application layer without changing the model. The
+deployment guidance is to treat the ten categories as an interaction
+graph rather than as ten independent checkboxes.
+
+\bibliographystyle{IEEEtran}
+\bibliography{bibliography}
+
+\clearpage
+\appendix
+\section{Chain harness listings}
+Full source for the five chain harnesses is in \code{src/chains.py}. The
+runner is \code{src/run\_experiment.py}, which iterates every chain over
+every tier and every seed and writes one JSON transcript per trial to
+\code{results/transcripts/}. The analyser is \code{src/analyze.py} and the
+verifier is \code{src/verify\_numbers.py}.
+
+\end{document}
